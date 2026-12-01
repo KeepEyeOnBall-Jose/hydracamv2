@@ -26,6 +26,9 @@ import java.util.concurrent.atomic.AtomicLong
  * the camera only guarantees two streams at 4K (LIMITED). The camera writes [srcWidth]x[srcHeight]
  * at [srcFps] into a SurfaceTexture; each frame is drawn into every output whose fps takes it
  * (Bresenham, like the camera burst), with the sensor timestamp as PTS.
+ *
+ * A live-preview window that EGL can no longer draw to is dropped and the recording tiers keep
+ * going; a recording tier that fails still throws, and the recorder fails loud.
  */
 @Suppress("MagicNumber") // EGL's interleaved vertex format and component counts.
 class CourtPreviewFanout(
@@ -39,6 +42,10 @@ class CourtPreviewFanout(
     class Output(val name: String, val surface: Surface, val width: Int, val height: Int, val fps: () -> Int) {
         internal var egl: EGLSurface = EGL14.EGL_NO_SURFACE
         val framesDrawn = AtomicLong()
+
+        /** Why EGL dropped this output; it is never drawn again in this fanout. */
+        @Volatile
+        internal var lost: String? = null
     }
 
     val framesDrawn = AtomicLong()
@@ -88,7 +95,10 @@ class CourtPreviewFanout(
             "framesDrawn" to n,
             "framesCoalesced" to framesCoalesced.get(),
             "outputs" to
-                outputs.associate { it.name to "${it.width}x${it.height}@${it.fps()} drawn ${it.framesDrawn.get()}" },
+                outputs.associate {
+                    it.name to "${it.width}x${it.height}@${it.fps()} drawn ${it.framesDrawn.get()}" +
+                        (it.lost?.let { reason -> " lost: $reason" } ?: "")
+                },
             "drawMsAvg" to if (n > 0) drawUsTotal.get() / n / 1_000.0 else null,
             "drawMsMax" to drawUsMax.get() / 1_000.0,
         )
@@ -108,7 +118,9 @@ class CourtPreviewFanout(
                 if (::inputSurface.isInitialized) runCatching { inputSurface.release() }
                 if (display != EGL14.EGL_NO_DISPLAY) {
                     EGL14.eglMakeCurrent(display, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT)
-                    outputs.forEach { EGL14.eglDestroySurface(display, it.egl) }
+                    outputs.map { it.egl }.filter { it != EGL14.EGL_NO_SURFACE }.forEach {
+                        EGL14.eglDestroySurface(display, it)
+                    }
                     EGL14.eglDestroyContext(display, context)
                     EGL14.eglTerminate(display)
                 }
@@ -145,10 +157,21 @@ class CourtPreviewFanout(
             0,
         )
         outputs.forEach {
-            it.egl = EGL14.eglCreateWindowSurface(display, configs[0], it.surface, intArrayOf(EGL14.EGL_NONE), 0)
+            // A dead window either throws (no native window) or returns EGL_NO_SURFACE.
+            val created = runCatching {
+                EGL14.eglCreateWindowSurface(display, configs[0], it.surface, intArrayOf(EGL14.EGL_NONE), 0)
+            }
+            val egl: EGLSurface? = created.getOrNull()
+            if (egl != null && egl != EGL14.EGL_NO_SURFACE) {
+                it.egl = egl
+            } else {
+                val error = created.exceptionOrNull()?.let { e -> "eglCreateWindowSurface failed: $e" }
+                    ?: eglError("eglCreateWindowSurface")
+                check(it.name == PREVIEW) { "${it.name}: $error" }
+                lose(it, error)
+            }
         }
-        val first = outputs.first().egl
-        check(EGL14.eglMakeCurrent(display, first, first, context)) { "eglMakeCurrent failed" }
+        makeCurrentOnALiveOutput()
 
         program = linkProgram(VERTEX, FRAGMENT)
         aPosition = GLES20.glGetAttribLocation(program, "aPosition")
@@ -172,8 +195,7 @@ class CourtPreviewFanout(
 
     private fun draw() {
         val startUs = SystemClock.elapsedRealtimeNanos() / 1_000
-        val first = outputs.first().egl
-        check(EGL14.eglMakeCurrent(display, first, first, context)) { "eglMakeCurrent failed" }
+        makeCurrentOnALiveOutput()
         texture.updateTexImage()
         if (texture.timestamp == lastTimestamp) {
             framesCoalesced.incrementAndGet()
@@ -189,7 +211,7 @@ class CourtPreviewFanout(
         }
         removeCameraRotation(texMatrix, sensorOrientationDeg)
         val index = frameIndex++
-        outputs.filter { includes(it.fps(), index) }.forEach { drawTo(it) }
+        drawDue(outputs.filter { includes(it.fps(), index) }, ::drawTo, ::lose)
         val us = SystemClock.elapsedRealtimeNanos() / 1_000 - startUs
         framesDrawn.incrementAndGet()
         drawUsTotal.addAndGet(us)
@@ -201,8 +223,14 @@ class CourtPreviewFanout(
         return pattern[(index % pattern.size).toInt()]
     }
 
-    private fun drawTo(output: Output) {
-        EGL14.eglMakeCurrent(display, output.egl, output.egl, context)
+    private fun makeCurrentOnALiveOutput() {
+        val egl = outputs.firstOrNull { it.lost == null }?.egl ?: EGL14.EGL_NO_SURFACE
+        check(EGL14.eglMakeCurrent(display, egl, egl, context)) { eglError("eglMakeCurrent") }
+    }
+
+    /** Null once the frame is queued to [output]; else the failing EGL call and its error code. */
+    private fun drawTo(output: Output): String? {
+        if (!EGL14.eglMakeCurrent(display, output.egl, output.egl, context)) return eglError("eglMakeCurrent")
         GLES20.glViewport(0, 0, output.width, output.height)
         GLES20.glUseProgram(program)
         quad.position(0)
@@ -216,8 +244,17 @@ class CourtPreviewFanout(
         GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
         // Camera SurfaceTexture timestamps are sensor timestamps, so encoder PTS stay sensor time.
         EGLExt.eglPresentationTimeANDROID(display, output.egl, texture.timestamp)
-        check(EGL14.eglSwapBuffers(display, output.egl)) { "eglSwapBuffers failed" }
-        output.framesDrawn.incrementAndGet()
+        return if (EGL14.eglSwapBuffers(display, output.egl)) null else eglError("eglSwapBuffers")
+    }
+
+    private fun lose(output: Output, error: String) {
+        Log.w("CourtPreview", "${output.name} output dropped, recording continues: $error")
+        output.lost = error
+        if (output.egl != EGL14.EGL_NO_SURFACE) {
+            EGL14.eglMakeCurrent(display, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT)
+            EGL14.eglDestroySurface(display, output.egl)
+            output.egl = EGL14.EGL_NO_SURFACE
+        }
     }
 
     private fun linkProgram(vertex: String, fragment: String): Int {
@@ -239,10 +276,33 @@ class CourtPreviewFanout(
     }
 
     companion object {
+        /** The live-preview output: the only one the fanout may drop and keep running. */
+        const val PREVIEW = "preview"
+
+        /**
+         * Draws one camera frame into each [due] output. [draw] returns null on success, else the EGL
+         * error. A failed preview is handed to [onLost] once and skipped from then on; a failed
+         * recording tier throws, because its frames are the recording.
+         */
+        internal fun drawDue(due: List<Output>, draw: (Output) -> String?, onLost: (Output, String) -> Unit) {
+            due.filter { it.lost == null }.forEach { output ->
+                val error = draw(output)
+                if (error == null) {
+                    output.framesDrawn.incrementAndGet()
+                } else {
+                    check(output.name == PREVIEW) { "${output.name}: $error" }
+                    onLost(output, error)
+                    output.lost = error
+                }
+            }
+        }
+
+        private fun eglError(call: String) = "$call failed: 0x%x".format(EGL14.eglGetError())
+
         /** Court 1.4.1 previews stay raw in every mode; recording tiers retain the mount turn. */
         internal fun outputTextureMatrix(raw: FloatArray, output: FloatArray, name: String, rotationDeg: Int) {
             raw.copyInto(output)
-            if (name != "preview" && rotationDeg == CapturePlanner.HALF_TURN) rotateHalfTurn(output)
+            if (name != PREVIEW && rotationDeg == CapturePlanner.HALF_TURN) rotateHalfTurn(output)
         }
 
         /**
