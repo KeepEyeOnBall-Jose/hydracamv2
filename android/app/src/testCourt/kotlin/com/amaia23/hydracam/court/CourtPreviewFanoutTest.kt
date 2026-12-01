@@ -4,9 +4,12 @@ import android.graphics.SurfaceTexture
 import android.opengl.EGL14
 import android.opengl.EGLContext
 import android.opengl.EGLDisplay
+import android.opengl.EGLSurface
 import android.view.Surface
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertThrows
+import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -100,6 +103,47 @@ class CourtPreviewFanoutTest {
         // this test deliberately never starts GL and only exercises queued-callback shutdown.
         ReflectionHelpers.setStaticField(EGL14::class.java, "EGL_NO_DISPLAY", mock(EGLDisplay::class.java))
         ReflectionHelpers.setStaticField(EGL14::class.java, "EGL_NO_CONTEXT", mock(EGLContext::class.java))
+        ReflectionHelpers.setStaticField(EGL14::class.java, "EGL_NO_SURFACE", mock(EGLSurface::class.java))
+    }
+
+    private fun output(name: String) = CourtPreviewFanout.Output(name, mock(Surface::class.java), 640, 360) { 30 }
+
+    @Test
+    fun aLostPreviewWindowIsDroppedWhileRecordingTiersKeepDrawing() {
+        // 2026-11-29 and 12-01: the preview encoder's EGL window failed eglSwapBuffers at match start,
+        // the throw escaped the frame callback and killed the app mid-recording.
+        val master = output("master")
+        val proxy = output("proxy")
+        val preview = output(CourtPreviewFanout.PREVIEW)
+        val drawn = mutableListOf<String>()
+        val lost = mutableListOf<String>()
+        repeat(2) {
+            CourtPreviewFanout.drawDue(
+                listOf(master, proxy, preview),
+                draw = {
+                    drawn += it.name
+                    if (it === preview) "eglSwapBuffers failed: 0x300d" else null
+                },
+                onLost = { output, error -> lost += "${output.name}: $error" },
+            )
+        }
+        assertEquals(listOf("preview: eglSwapBuffers failed: 0x300d"), lost)
+        assertEquals(listOf("master", "proxy", "preview", "master", "proxy"), drawn)
+        assertEquals("eglSwapBuffers failed: 0x300d", preview.lost)
+        assertEquals(listOf(2L, 2L, 0L), listOf(master, proxy, preview).map { it.framesDrawn.get() })
+    }
+
+    @Test
+    fun aRecordingTierEglFailureStillFailsLoudWithItsName() {
+        // A lost proxy or master means a lost recording: keep failing the recorder, now with the output and error.
+        val error = assertThrows(IllegalStateException::class.java) {
+            CourtPreviewFanout.drawDue(
+                listOf(output("proxy"), output(CourtPreviewFanout.PREVIEW)),
+                draw = { if (it.name == "proxy") "eglSwapBuffers failed: 0x300b" else null },
+                onLost = { _, _ -> error("a recording tier is never dropped") },
+            )
+        }
+        assertTrue(error.message, error.message!!.contains("proxy: eglSwapBuffers failed: 0x300b"))
     }
 
     @Test

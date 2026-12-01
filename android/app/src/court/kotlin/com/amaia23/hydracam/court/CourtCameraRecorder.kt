@@ -628,7 +628,7 @@ class CourtCameraRecorder(
                 preview?.let { surface ->
                     add(
                         CourtPreviewFanout.Output(
-                            "preview",
+                            CourtPreviewFanout.PREVIEW,
                             surface,
                             PreviewStart.WIDTH.toInt(),
                             PreviewStart.HEIGHT.toInt(),
