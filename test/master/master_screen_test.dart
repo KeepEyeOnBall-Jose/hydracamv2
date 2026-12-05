@@ -437,6 +437,63 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
   });
 
+  testWidgets("phone portrait session panel lays out with slaves connected",
+      (tester) async {
+    // Regression 2026-12-05: on a Galaxy S9 (360x740 dp) the portrait
+    // session panel threw "LayoutBuilder does not support returning
+    // intrinsic dimensions" from IntrinsicHeight and rendered blank.
+    // setSurfaceSize leaves MediaQuery landscape (800x600), so drive the
+    // view itself to get the portrait branch a real phone takes.
+    tester.view.physicalSize = const Size(1080, 2220);
+    tester.view.devicePixelRatio = 3.0;
+    addTearDown(tester.view.reset);
+
+    final masterServer = MockMasterServer();
+    final announcer = MockMasterAnnouncer();
+    final slaves = [
+      for (var i = 0; i < 3; i++)
+        ConnectedDeviceInfo(
+          deviceId: "phone-slave-$i",
+          remoteIp: "192.168.178.${130 + i}",
+          networkStatus: ConnectedDeviceNetworkStatus.ready,
+          registeredAt: DateTime.utc(2026, 12, 5, 9),
+          lastSeen: DateTime.utc(2026, 12, 5, 9, 0, 1),
+        ),
+    ];
+    when(() => masterServer.cameraService)
+        .thenReturn(CameraServiceSingleton.instance);
+    when(() => masterServer.getConnectedDeviceInfos()).thenReturn(slaves);
+    when(() => masterServer.getConnectedDeviceIds())
+        .thenReturn([for (final s in slaves) s.deviceId]);
+    when(() => masterServer.startServer()).thenAnswer((_) async {});
+    when(() => masterServer.stopServer()).thenReturn(null);
+    when(() => announcer.startBroadcasting()).thenReturn(null);
+    when(() => announcer.stopBroadcasting()).thenReturn(null);
+    SessionManager.instance.joinSession(
+      "phone-portrait-session-guid",
+      "phone-portrait-session-id",
+      deviceType: "Master",
+    );
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: MasterScreen(
+          masterServer: masterServer,
+          announcer: announcer,
+        ),
+      ),
+    );
+    await tester.pump();
+    await tester.pump();
+
+    expect(tester.takeException(), isNull);
+    final record = find.widgetWithText(ElevatedButton, "Start Recording");
+    expect(record, findsOneWidget);
+    expect(tester.getSize(record).height, greaterThan(0));
+
+    await tester.pumpWidget(const SizedBox.shrink());
+  });
+
   testWidgets("recording start path opens master video preview",
       (tester) async {
     addTearDown(() async {
