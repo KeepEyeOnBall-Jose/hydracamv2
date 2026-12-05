@@ -788,23 +788,35 @@ class MasterScreenState extends State<MasterScreen> {
 
     // Adjust layout based on orientation
     if (MediaQuery.of(context).orientation == Orientation.portrait) {
-      // Vertical layout: controls and media list stacked
-      return Column(
-        children: [
-          IntrinsicHeight(
-            child: Padding(
-              padding: const EdgeInsets.all(8.0),
-              child: controls,
-            ),
-          ),
-          const SizedBox(height: 20),
-          Expanded(
-            child: Padding(
-              padding: const EdgeInsets.all(8.0),
-              child: mediaList,
-            ),
-          ),
-        ],
+      // Vertical layout: controls and media list stacked. `controls` is a
+      // LayoutBuilder, which cannot report intrinsic sizes, so cap it and
+      // scroll instead of wrapping it in IntrinsicHeight.
+      return LayoutBuilder(
+        builder: (context, constraints) {
+          final controlsMaxHeight = constraints.maxHeight.isFinite
+              ? constraints.maxHeight * 0.6
+              : double.infinity;
+          return Column(
+            children: [
+              ConstrainedBox(
+                constraints: BoxConstraints(maxHeight: controlsMaxHeight),
+                child: SingleChildScrollView(
+                  child: Padding(
+                    padding: const EdgeInsets.all(8.0),
+                    child: controls,
+                  ),
+                ),
+              ),
+              const SizedBox(height: 20),
+              Expanded(
+                child: Padding(
+                  padding: const EdgeInsets.all(8.0),
+                  child: mediaList,
+                ),
+              ),
+            ],
+          );
+        },
       );
     } else {
       // Horizontal layout: controls on the left, media list on the right
