@@ -37,4 +37,25 @@ class CaptureReadbackStateTest {
         assertFalse(state.completed(gen3, third))
         assertNull(state.latest())
     }
+
+    /** The start-signal torch re-issued the request as K2's start snapshot was taken (Court 2, 2026-12-08). */
+    @Test
+    fun reissueWithSameControlsKeepsEvidenceButStillDropsOlderCallbacks() {
+        val state = CaptureReadbackState()
+        val lockedGen = state.reset()
+        val locked = CaptureReadback(aeLock = true, awbLock = true, sensitivity = 3200)
+        assertTrue(state.completed(lockedGen, locked))
+
+        val torchGen = state.reissue(lockedGen)!!
+        assertEquals(locked, state.latest())
+        assertFalse(state.completed(lockedGen, locked))
+        assertNull(state.reissue(lockedGen))
+        val torchResult = CaptureReadback(aeLock = true, awbLock = true, sensitivity = 3201)
+        assertTrue(state.completed(torchGen, torchResult))
+        assertEquals(torchResult, state.latest())
+
+        state.reset()
+        assertNull(state.reissue(torchGen))
+        assertNull(state.latest())
+    }
 }

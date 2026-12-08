@@ -749,12 +749,14 @@ class CourtCameraRecorder(
 
         /**
          * Must run on [handler]. One repeating request, or a burst whose slots feed the preview
-         * output at [previewFps] (see [PreviewBurst]); every slot feeds both encoders.
+         * output at [previewFps] (see [PreviewBurst]); every slot feeds both encoders. [sameControls]
+         * keeps the 3A evidence: K2's start snapshot must not go blank because the start torch fired.
          */
-        private fun submit() {
+        private fun submit(sameControls: Boolean = false) {
             val request = builder ?: return
             val current = session ?: return
-            requestGeneration = readback.transition(requestGeneration) ?: return
+            val next = if (sameControls) readback.reissue(requestGeneration) else readback.transition(requestGeneration)
+            requestGeneration = next ?: return
             request.setTag(requestGeneration)
             request.set(
                 CaptureRequest.FLASH_MODE,
@@ -786,7 +788,7 @@ class CourtCameraRecorder(
         fun resubmit(what: String) {
             handler.post {
                 try {
-                    submit()
+                    submit(sameControls = true)
                 } catch (error: Exception) {
                     logger.warn(TAG, "$what update failed.", error)
                 }
