@@ -32,9 +32,13 @@ import com.amaia23.hydracam.phonecore.FocusLock
 import com.amaia23.hydracam.phonecore.TsVideoCodec
 import java.io.IOException
 import java.nio.ByteBuffer
+import java.util.concurrent.Callable
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.ExecutionException
 import java.util.concurrent.Executors
+import java.util.concurrent.Future
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
 import kotlin.math.max
 import kotlin.math.min
 
@@ -135,18 +139,48 @@ class CourtCameraRecorder(
     }
 
     override fun prepare(sessionId: String, profile: RecordProfile, capture: CaptureTarget) {
-        control.execute {
-            if (recording != null) {
-                return@execute
+        val startMs = SystemClock.elapsedRealtime()
+        val opened = control.submit(
+            Callable<CameraPipeline?> {
+                if (recording != null) {
+                    return@Callable null
+                }
+                armed = true
+                try {
+                    ensurePipeline(PipelineKey(profile, capture, mount().continuousAuto), sessionId)
+                } catch (error: Exception) {
+                    // Not armed: holdCameraForPreview(false) and disarm() must be free to close the camera.
+                    armed = false
+                    fail(sessionId, "camera_open: ${error.message}", error)
+                    null
+                }
+            },
+        )
+        awaitLock(sessionId, startMs, opened)
+    }
+
+    /** Holds the prepare ack until this session's 3A lock, at most [PREPARE_LOCK_WAIT_MS] (see there). */
+    private fun awaitLock(sessionId: String, startMs: Long, opened: Future<CameraPipeline?>) {
+        try {
+            val camera = opened.get(PREPARE_LOCK_WAIT_MS, TimeUnit.MILLISECONDS)
+            if (camera == null || camera.key.continuousAuto) {
+                return
             }
-            armed = true
-            try {
-                ensurePipeline(PipelineKey(profile, capture, mount().continuousAuto), sessionId)
-            } catch (error: Exception) {
-                // Not armed: holdCameraForPreview(false) and disarm() must be free to close the camera.
-                armed = false
-                fail(sessionId, "camera_open: ${error.message}", error)
+            val now = { SystemClock.elapsedRealtime() }
+            val locked = awaitLocked(startMs, PREPARE_LOCK_WAIT_MS, now, { Thread.sleep(it) }) { camera.locked }
+            val waited = now() - startMs
+            if (locked) {
+                logger.info(TAG, "3A locked for $sessionId $waited ms after record.prepare.")
+            } else {
+                logger.warn(TAG, "3A not locked $waited ms after record.prepare $sessionId; acking anyway.")
             }
+        } catch (error: InterruptedException) {
+            Thread.currentThread().interrupt()
+            logger.warn(TAG, "record.prepare $sessionId interrupted while waiting for the 3A lock.", error)
+        } catch (error: TimeoutException) {
+            logger.warn(TAG, "record.prepare $sessionId: camera not open in $PREPARE_LOCK_WAIT_MS ms; acking.", error)
+        } catch (error: ExecutionException) {
+            logger.warn(TAG, "record.prepare $sessionId: opening the camera failed.", error)
         }
     }
 
@@ -880,6 +914,8 @@ class CourtCameraRecorder(
         fun rewarm(sessionId: String) {
             val generation = readback.reset()
             warmedFor = sessionId
+            // Now, not on the handler: a prepare waiting for this session's lock must not see the old one.
+            locked = false
             handler.post {
                 try {
                     unlock(sessionId, generation)
