@@ -34,6 +34,11 @@ def hydracamNdkVersion =
 // here yet — that lands in the dedicated physical DAT integration step.
 def withMetaDat =
     (project.findProperty("withMetaDat") ?: "false").toString().toBoolean()
+// Remote fleet phones sit PIN-locked; `-PhydracamShowWhenLocked=true` lets the
+// hand-held app run over the keyguard (see LockScreenPresence.kt). Store builds
+// keep the default and never show over the lock screen.
+def hydracamShowWhenLocked =
+    (project.findProperty("hydracamShowWhenLocked") ?: "false").toString().toBoolean()
 // Opt-in court runtime (K1) flavor, `com.amaia23.hydracam.court`. Hand-held
 // builds stay flavorless so their APK paths and cross-platform `flutter run`
 // commands are unchanged (iOS/macOS have no matching schemes). The flavor exists
@@ -129,6 +134,7 @@ android {
         manifestPlaceholders["mwdatRedirectScheme"] = "com.amaia23.hydracam.mwdat"
         manifestPlaceholders["mwdatApplicationId"] = "0"
         buildConfigField "boolean", "META_DAT_BRIDGE", "${withMetaDat}"
+        buildConfigField "boolean", "SHOW_WHEN_LOCKED", "${hydracamShowWhenLocked}"
     }
 
     signingConfigs {
