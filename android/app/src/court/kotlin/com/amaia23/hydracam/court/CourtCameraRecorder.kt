@@ -1063,16 +1063,24 @@ class CourtCameraRecorder(
                 return info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0
             }
 
+            /** This encoder's own pts clock, from its first frame (see [PtsClock.clockOf]). */
+            private var onRealtime = false
+
             private fun publishFrame(bytes: ByteArray) {
                 if (first) {
                     first = false
                     if (ptsClock.check(info.presentationTimeUs)) {
                         logger.info(TAG, "Sensor timestamps follow the other clock; switched pts timebase.")
                     }
+                    onRealtime = ptsClock.clockOf(info.presentationTimeUs)
+                    val shiftUs = ptsClock.toChosen(info.presentationTimeUs, onRealtime) - info.presentationTimeUs
+                    if (shiftUs != 0L) {
+                        logger.info(TAG, "$tier timestamps follow the other clock; shifted by ${shiftUs / 1_000} ms.")
+                    }
                 }
                 onEncodedFrame(
                     tier,
-                    info.presentationTimeUs,
+                    ptsClock.toChosen(info.presentationTimeUs, onRealtime),
                     bytes,
                     info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME != 0,
                 )
