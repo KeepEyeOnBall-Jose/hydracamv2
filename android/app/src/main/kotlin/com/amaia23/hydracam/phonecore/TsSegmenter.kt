@@ -231,7 +231,37 @@ class PtsClock(
         return switched
     }
 
+    /**
+     * One encoder's own clock, from its first pts. A direct camera→MediaCodec surface can carry
+     * MONOTONIC while the GL fanout carries the sensor's BOOTTIME (Court 2 S20 FE 5G, 2026-12-08:
+     * 63 s of suspend since boot shifted the 4K master, so the record window cut a minute off it).
+     * Under [MIN_CLOCK_GAP_US] apart, encoder latency could fake a verdict: the chosen clock wins.
+     */
+    @Synchronized
+    fun clockOf(ptsUs: Long): Boolean {
+        val realtime = realtimeUs()
+        val monotonic = monotonicUs()
+        if (abs(realtime - monotonic) < MIN_CLOCK_GAP_US) {
+            return useRealtime
+        }
+        return abs(realtime - ptsUs) <= abs(monotonic - ptsUs)
+    }
+
+    /** [ptsUs] on the clock [check] chose; [onRealtime] is the encoder's [clockOf] verdict. */
+    @Synchronized
+    fun toChosen(ptsUs: Long, onRealtime: Boolean): Long {
+        if (onRealtime == useRealtime) {
+            return ptsUs
+        }
+        val gap = realtimeUs() - monotonicUs()
+        return if (useRealtime) ptsUs + gap else ptsUs - gap
+    }
+
     fun wallMsFor(ptsUs: Long): Long = wallMs() - (nowUs() - ptsUs) / 1_000
+
+    companion object {
+        const val MIN_CLOCK_GAP_US = 1_000_000L
+    }
 }
 
 /**

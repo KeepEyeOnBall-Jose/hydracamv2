@@ -17,6 +17,14 @@ class CaptureReadbackState {
     @Synchronized
     fun transition(expected: Long): Long? = if (generation == expected) reset() else null
 
+    /** Same capture controls (torch, preview cadence): older callbacks still drop, the evidence stands. */
+    @Synchronized
+    fun reissue(expected: Long): Long? {
+        if (generation != expected) return null
+        generation += 1
+        return generation
+    }
+
     /** The tag comes from the completed Camera2 request, never from the current planned controls. */
     @Synchronized
     fun completed(requestTag: Any?, result: CaptureReadback): Boolean {

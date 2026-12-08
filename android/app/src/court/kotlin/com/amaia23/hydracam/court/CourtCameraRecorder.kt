@@ -32,9 +32,13 @@ import com.amaia23.hydracam.phonecore.FocusLock
 import com.amaia23.hydracam.phonecore.TsVideoCodec
 import java.io.IOException
 import java.nio.ByteBuffer
+import java.util.concurrent.Callable
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.ExecutionException
 import java.util.concurrent.Executors
+import java.util.concurrent.Future
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
 import kotlin.math.max
 import kotlin.math.min
 
@@ -135,18 +139,48 @@ class CourtCameraRecorder(
     }
 
     override fun prepare(sessionId: String, profile: RecordProfile, capture: CaptureTarget) {
-        control.execute {
-            if (recording != null) {
-                return@execute
+        val startMs = SystemClock.elapsedRealtime()
+        val opened = control.submit(
+            Callable<CameraPipeline?> {
+                if (recording != null) {
+                    return@Callable null
+                }
+                armed = true
+                try {
+                    ensurePipeline(PipelineKey(profile, capture, mount().continuousAuto), sessionId)
+                } catch (error: Exception) {
+                    // Not armed: holdCameraForPreview(false) and disarm() must be free to close the camera.
+                    armed = false
+                    fail(sessionId, "camera_open: ${error.message}", error)
+                    null
+                }
+            },
+        )
+        awaitLock(sessionId, startMs, opened)
+    }
+
+    /** Holds the prepare ack until this session's 3A lock, at most [PREPARE_LOCK_WAIT_MS] (see there). */
+    private fun awaitLock(sessionId: String, startMs: Long, opened: Future<CameraPipeline?>) {
+        try {
+            val camera = opened.get(PREPARE_LOCK_WAIT_MS, TimeUnit.MILLISECONDS)
+            if (camera == null || camera.key.continuousAuto) {
+                return
             }
-            armed = true
-            try {
-                ensurePipeline(PipelineKey(profile, capture, mount().continuousAuto), sessionId)
-            } catch (error: Exception) {
-                // Not armed: holdCameraForPreview(false) and disarm() must be free to close the camera.
-                armed = false
-                fail(sessionId, "camera_open: ${error.message}", error)
+            val now = { SystemClock.elapsedRealtime() }
+            val locked = awaitLocked(startMs, PREPARE_LOCK_WAIT_MS, now, { Thread.sleep(it) }) { camera.locked }
+            val waited = now() - startMs
+            if (locked) {
+                logger.info(TAG, "3A locked for $sessionId $waited ms after record.prepare.")
+            } else {
+                logger.warn(TAG, "3A not locked $waited ms after record.prepare $sessionId; acking anyway.")
             }
+        } catch (error: InterruptedException) {
+            Thread.currentThread().interrupt()
+            logger.warn(TAG, "record.prepare $sessionId interrupted while waiting for the 3A lock.", error)
+        } catch (error: TimeoutException) {
+            logger.warn(TAG, "record.prepare $sessionId: camera not open in $PREPARE_LOCK_WAIT_MS ms; acking.", error)
+        } catch (error: ExecutionException) {
+            logger.warn(TAG, "record.prepare $sessionId: opening the camera failed.", error)
         }
     }
 
@@ -715,12 +749,14 @@ class CourtCameraRecorder(
 
         /**
          * Must run on [handler]. One repeating request, or a burst whose slots feed the preview
-         * output at [previewFps] (see [PreviewBurst]); every slot feeds both encoders.
+         * output at [previewFps] (see [PreviewBurst]); every slot feeds both encoders. [sameControls]
+         * keeps the 3A evidence: K2's start snapshot must not go blank because the start torch fired.
          */
-        private fun submit() {
+        private fun submit(sameControls: Boolean = false) {
             val request = builder ?: return
             val current = session ?: return
-            requestGeneration = readback.transition(requestGeneration) ?: return
+            val next = if (sameControls) readback.reissue(requestGeneration) else readback.transition(requestGeneration)
+            requestGeneration = next ?: return
             request.setTag(requestGeneration)
             request.set(
                 CaptureRequest.FLASH_MODE,
@@ -752,7 +788,7 @@ class CourtCameraRecorder(
         fun resubmit(what: String) {
             handler.post {
                 try {
-                    submit()
+                    submit(sameControls = true)
                 } catch (error: Exception) {
                     logger.warn(TAG, "$what update failed.", error)
                 }
@@ -880,6 +916,8 @@ class CourtCameraRecorder(
         fun rewarm(sessionId: String) {
             val generation = readback.reset()
             warmedFor = sessionId
+            // Now, not on the handler: a prepare waiting for this session's lock must not see the old one.
+            locked = false
             handler.post {
                 try {
                     unlock(sessionId, generation)
@@ -1025,16 +1063,24 @@ class CourtCameraRecorder(
                 return info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0
             }
 
+            /** This encoder's own pts clock, from its first frame (see [PtsClock.clockOf]). */
+            private var onRealtime = false
+
             private fun publishFrame(bytes: ByteArray) {
                 if (first) {
                     first = false
                     if (ptsClock.check(info.presentationTimeUs)) {
                         logger.info(TAG, "Sensor timestamps follow the other clock; switched pts timebase.")
                     }
+                    onRealtime = ptsClock.clockOf(info.presentationTimeUs)
+                    val shiftUs = ptsClock.toChosen(info.presentationTimeUs, onRealtime) - info.presentationTimeUs
+                    if (shiftUs != 0L) {
+                        logger.info(TAG, "$tier timestamps follow the other clock; shifted by ${shiftUs / 1_000} ms.")
+                    }
                 }
                 onEncodedFrame(
                     tier,
-                    info.presentationTimeUs,
+                    ptsClock.toChosen(info.presentationTimeUs, onRealtime),
                     bytes,
                     info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME != 0,
                 )
