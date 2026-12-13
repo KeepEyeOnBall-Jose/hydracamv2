@@ -6,6 +6,7 @@ import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
 import android.media.MediaMetadataRetriever
 import android.os.Build
+import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
@@ -91,6 +92,11 @@ class MainActivity: FlutterActivity() {
 	// isAvailable() reports a live Meta DAT stream.
 	private val realPovBridge: WearablePovBridge? by lazy {
 		RealMetaPovBridgeFactory.createOrNull(this)
+	}
+
+	override fun onCreate(savedInstanceState: Bundle?) {
+		super.onCreate(savedInstanceState)
+		LockScreenPresence.apply(this, BuildConfig.SHOW_WHEN_LOCKED)
 	}
 
 	override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
