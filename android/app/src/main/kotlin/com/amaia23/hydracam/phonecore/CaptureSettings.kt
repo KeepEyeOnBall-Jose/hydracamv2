@@ -74,8 +74,12 @@ data class CapturePlan(
 object CapturePlanner {
     const val HALF_TURN = C1ContractConstants.Rotation.DEG_180
 
-    /** 1/500 s: sharp ball and racket frames at 30 fps (PRD C.1). */
-    const val DEFAULT_SHUTTER_NS = 2_000_000L
+    /**
+     * 1/100 s: one whole 100 Hz flicker cycle of 50 Hz mains lighting, so club lights cannot band
+     * the frame, at 5x less gain than 1/500 s (PRD C.1). 1/500 s banded every court video and
+     * needed 10x the auto gain (Jose, 2026-12-13).
+     */
+    const val DEFAULT_SHUTTER_NS = 10_000_000L
     const val STABILIZATION_OFF = 0
     const val STABILIZATION_ON = 1
 
