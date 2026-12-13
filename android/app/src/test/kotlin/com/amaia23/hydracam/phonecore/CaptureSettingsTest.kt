@@ -127,8 +127,8 @@ class CaptureSettingsTest {
         )
 
         val defaultPlan = plan() as CapturePlan
-        assertEquals(833, defaultPlan.isoFor(autoIso = 100, autoExposureNs = 16_666_667L))
-        assertEquals(3200, defaultPlan.isoFor(autoIso = 800, autoExposureNs = 33_333_333L))
+        assertEquals(167, defaultPlan.isoFor(autoIso = 100, autoExposureNs = 16_666_667L))
+        assertEquals(2667, defaultPlan.isoFor(autoIso = 800, autoExposureNs = 33_333_333L))
         assertNull((plan(lenses = listOf(wide.copy(manualSensor = false))) as CapturePlan).isoFor(100, 16_666_667L))
 
         assertEquals(1.4, LensInfo.viewWidth(5.6f, floatArrayOf(4.3f, 4.0f))!!, 1e-6)

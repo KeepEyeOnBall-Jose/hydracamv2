@@ -71,8 +71,17 @@ class CaptureSettingsTest {
     }
 
     @Test
-    fun theDefaultShutterIsAFiveHundredthOfASecond() {
-        assertEquals(2_000_000L, CapturePlanner.DEFAULT_SHUTTER_NS)
+    fun theDefaultShutterIsAHundredthOfASecond() {
+        assertEquals(10_000_000L, CapturePlanner.DEFAULT_SHUTTER_NS)
+    }
+
+    @Test
+    fun theDefaultShutterSpansWholeFlickerCyclesOf50HzLighting() {
+        // 50 Hz mains lights pulse at 100 Hz: a shutter of whole 10 ms cycles sees no rolling bands
+        // (1/500 s banded every court video on 2026-12-10).
+        val flickerCycleNs = 1_000_000_000L / 100
+        assertEquals(0L, CapturePlanner.DEFAULT_SHUTTER_NS % flickerCycleNs)
+        assertTrue(CapturePlanner.DEFAULT_SHUTTER_NS >= flickerCycleNs)
     }
 
     @Test
@@ -226,10 +235,10 @@ class CaptureSettingsTest {
 
     @Test
     fun theShutterIsClampedToTheSensorAndTheFrame() {
-        val slowSensor = wide.copy(exposureRangeNs = 5_000_000L..100_000_000L)
+        val slowSensor = wide.copy(exposureRangeNs = 15_000_000L..100_000_000L)
         val fastFrame = wide.copy(aeFpsRanges = listOf(1000..1000), exposureRangeNs = 10_000L..100_000_000L)
 
-        assertEquals(5_000_000L, planned(lenses = listOf(slowSensor)).shutterNs)
+        assertEquals(15_000_000L, planned(lenses = listOf(slowSensor)).shutterNs)
         val fast = plan(lenses = listOf(fastFrame), wanted = profile.copy(fps = 1000)) as CapturePlan
         assertEquals(1_000_000L, fast.shutterNs)
     }
@@ -245,9 +254,12 @@ class CaptureSettingsTest {
     fun theShutterKeepsTheAutoExposureBrightnessThroughIso() {
         val plan = planned()
 
-        // Auto chose 1/60 s at ISO 100; 1/500 s needs 500/60 times the gain.
-        assertEquals(833, plan.isoFor(autoIso = 100, autoExposureNs = 16_666_667L))
-        assertEquals(3200, plan.isoFor(autoIso = 800, autoExposureNs = 33_333_333L))
+        // Auto chose 1/60 s at ISO 100; 1/100 s needs 100/60 times the gain.
+        assertEquals(167, plan.isoFor(autoIso = 100, autoExposureNs = 16_666_667L))
+        assertEquals(2667, plan.isoFor(autoIso = 800, autoExposureNs = 33_333_333L))
+        // Court 3 S10e on 2026-12-13: auto 1/50 s at ISO 61 (1/500 s had needed ISO 610).
+        assertEquals(122, plan.isoFor(autoIso = 61, autoExposureNs = 19_990_000L))
+        assertEquals(3200, plan.isoFor(autoIso = 3200, autoExposureNs = 33_333_333L))
         assertEquals(50, plan.isoFor(autoIso = 50, autoExposureNs = 1_000_000L))
         assertNull(planned(lenses = listOf(wide.copy(manualSensor = false))).isoFor(100, 16_666_667L))
     }
