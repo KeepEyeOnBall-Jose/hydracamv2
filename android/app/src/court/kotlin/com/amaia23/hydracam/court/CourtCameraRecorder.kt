@@ -68,6 +68,31 @@ private data class PipelineKey(val profile: RecordProfile, val capture: CaptureT
 /** Enrolled mount and the court's camera policy, without device credentials. */
 data class RecorderMount(val slot: String, val continuousAuto: Boolean)
 
+/** Camera2 may reject a third surface even if it advertises each size separately. */
+internal enum class PreviewRoute {
+    DIRECT,
+    SHARED,
+    ROTATED,
+    OFF,
+    ;
+
+    fun afterRejection(): PreviewRoute? = when (this) {
+        DIRECT -> SHARED
+        SHARED -> OFF
+        // A half-turn is part of the recording contract, so it must never be dropped.
+        ROTATED, OFF -> null
+    }
+
+    companion object {
+        fun initial(rotated: Boolean, hasPreview: Boolean, uhd: Boolean): PreviewRoute = when {
+            rotated -> ROTATED
+            !hasPreview -> OFF
+            uhd -> SHARED
+            else -> DIRECT
+        }
+    }
+}
+
 /**
  * H5/H6/H15/H17: one Camera2 session feeding a master and a proxy (low) H.264 encoder, each cut into
  * 6 s MPEG-TS segments. C1 1.16: the lens, zoom and stabilization come from `record.prepare.capture`
@@ -76,8 +101,8 @@ data class RecorderMount(val slot: String, val continuousAuto: Boolean)
  * request. Audio only when `record.start.audio`. The camera is closed when idle, unless the live
  * preview holds it ([CourtPreviewSeam]).
  *
- * The preview encoder's surface joins the capture session at open (or the session is retried
- * without it); preview on/off only swaps the repeating burst, so the master never sees a rebuild.
+ * At open, try the preview surface directly or share the proxy stream when the camera needs it.
+ * Preview on/off never rebuilds the master's capture session.
  *
  * Port calls return at once; work runs on one control thread.
  */
@@ -533,6 +558,8 @@ class CourtCameraRecorder(
 
         /** Read once: a surface set later joins at the next open. */
         private val preview: Surface? = previewSurface
+        private val masterSize = Size(plan.masterSize.first, plan.masterSize.second)
+        private val proxySize = Size(plan.proxySize.first, plan.proxySize.second)
         private var fanout: CourtPreviewFanout? = null
         private val configs = mutableMapOf<String, ByteArray>()
         private var device: CameraDevice? = null
@@ -585,14 +612,16 @@ class CourtCameraRecorder(
         @SuppressLint("MissingPermission")
         fun open() {
             // The planner already checked both sizes are among the camera's MediaCodec outputs.
-            val masterSize = Size(plan.masterSize.first, plan.masterSize.second)
-            val proxySize = Size(plan.proxySize.first, plan.proxySize.second)
             val masterMime = if (plan.codec == CaptureTarget.CODEC_HEVC) MIME_HEVC else MIME_AVC
             encoders[C1.TIER_MASTER] =
                 VideoEncoder(C1.TIER_MASTER, masterSize, profile.fps, profile.masterKbps, masterMime)
             encoders[C1.TIER_PROXY] = VideoEncoder(C1.TIER_PROXY, proxySize, profile.fps, profile.proxyKbps, MIME_AVC)
             encoders.values.forEach { it.start() }
-            openFanout(masterSize, proxySize)
+            val route = PreviewRoute.initial(
+                rotated = plan.rotationDeg == CapturePlanner.HALF_TURN,
+                hasPreview = preview != null,
+                uhd = profile.masterRes == C1ContractConstants.Profile.MASTER_RES_2160P,
+            )
 
             val opened = CountDownLatch(1)
             var openError: Exception? = null
@@ -601,7 +630,7 @@ class CourtCameraRecorder(
                 object : CameraDevice.StateCallback() {
                     override fun onOpened(camera: CameraDevice) {
                         device = camera
-                        configureSession(camera) { error ->
+                        configureSession(camera, route) { error ->
                             openError = error
                             opened.countDown()
                         }
@@ -633,11 +662,8 @@ class CourtCameraRecorder(
             )
         }
 
-        private fun openFanout(masterSize: Size, proxySize: Size) {
+        private fun openFanout() {
             val rotated = plan.rotationDeg == CapturePlanner.HALF_TURN
-            if (!rotated && (profile.masterRes != C1ContractConstants.Profile.MASTER_RES_2160P || preview == null)) {
-                return
-            }
             // Upright masters stay direct. A half-turn rotates actual pixels in recording tiers;
             // live preview stays raw. All encoders retain the same sensor timestamps.
             val outputs = buildList {
@@ -682,7 +708,28 @@ class CourtCameraRecorder(
             fanout?.start()
         }
 
-        private fun configureSession(camera: CameraDevice, withPreview: Boolean = true, done: (Exception?) -> Unit) {
+        private fun configureSession(camera: CameraDevice, route: PreviewRoute, done: (Exception?) -> Unit) {
+            fun rejected(error: Exception) {
+                val next = route.afterRejection() ?: return done(error)
+                logger.warn(TAG, "Camera refused preview route $route, retrying with $next.", error)
+                fanout?.release()
+                fanout = null
+                configureSession(camera, next, done)
+            }
+            try {
+                if (route == PreviewRoute.SHARED || route == PreviewRoute.ROTATED) openFanout()
+                createSession(camera, route, done, ::rejected)
+            } catch (error: Exception) {
+                rejected(error)
+            }
+        }
+
+        private fun createSession(
+            camera: CameraDevice,
+            route: PreviewRoute,
+            done: (Exception?) -> Unit,
+            rejected: (Exception) -> Unit,
+        ) {
             val recordSurfaces = fanout?.let {
                 if (plan.rotationDeg == CapturePlanner.HALF_TURN) {
                     listOf(it.inputSurface)
@@ -691,7 +738,7 @@ class CourtCameraRecorder(
                 }
             }
                 ?: encoders.values.map { it.surface }
-            val extra = preview?.takeIf { withPreview && fanout == null }
+            val extra = preview?.takeIf { route == PreviewRoute.DIRECT }
             camera.createCaptureSession(
                 recordSurfaces + listOfNotNull(extra),
                 object : CameraCaptureSession.StateCallback() {
@@ -713,13 +760,8 @@ class CourtCameraRecorder(
                     }
 
                     override fun onConfigureFailed(configured: CameraCaptureSession) {
-                        if (extra != null) {
-                            // The recording comes first: drop the preview output rather than fail.
-                            logger.warn(TAG, "Capture session refused the preview output; recording without it.")
-                            configureSession(camera, withPreview = false, done = done)
-                        } else {
-                            done(IllegalStateException("Capture session configuration failed."))
-                        }
+                        configured.close()
+                        rejected(IllegalStateException("Capture session configuration failed."))
                     }
                 },
                 handler,

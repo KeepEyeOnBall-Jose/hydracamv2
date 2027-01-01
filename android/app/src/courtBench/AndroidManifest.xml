@@ -1,0 +1,7 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" tools:node="remove"/>
+    <application android:label="KVisor Test Court" tools:replace="android:label">
+        <receiver android:name="com.amaia23.hydracam.court.CourtBootReceiver" tools:node="remove"/>
+    </application>
+</manifest>

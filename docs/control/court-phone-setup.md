@@ -6,6 +6,27 @@ This document defines the canonical host and phone-side bring-up tooling for
 Samsung Android court phones in `hydracamv2`, aligned with K2 Court Cloud
 contract **C1 `1.29`** and its single device record model.
 
+## Isolated camera test
+
+For Media Timeline's physical S1 smoke, build a separate debug APK after
+`flutter pub get` from this checkout. This leaves the enrolled recorder in
+place and excludes the test app from boot and package replacement broadcasts.
+
+```bash
+android/gradlew -p android -PhydracamCourt=true -PhydracamCourtBench=true \
+  -Ptarget=lib/court/main_court.dart -Ptarget-platform=android-arm64 \
+  :app:assembleCourtDebug
+```
+
+Before installing, check the APK package is
+`com.amaia23.hydracam.court.bench` and its label is **KVisor Test Court**.
+The normal debug APK uses the same filename. The bench flag disables release
+and profile variants. Use the bench package only with a local test court.
+The test app needs its own camera and microphone permissions and the recorder's
+root check still applies. Keep the enrolled recorder idle. Let the smoke
+runner supply short-lived local enrollment and stop the test app afterward.
+Skip the fleet provisioning steps below for this test.
+
 ## Overview and Files
 
 | Component | Path | Responsibility |

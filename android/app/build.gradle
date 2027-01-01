@@ -45,6 +45,11 @@ def hydracamCourt =
         (project.findProperty("target") ?: "").toString()
             .replace("\\", "/")
             .contains("lib/court/")
+// A temporary court can coexist with the enrolled recorder on the same device.
+def courtBench = (project.findProperty("hydracamCourtBench") ?: "false").toString().toBoolean()
+if (courtBench && !hydracamCourt) {
+    throw new GradleException("Use the court entrypoint for a bench APK.")
+}
 if (hydracamCourt) {
     apply plugin: "com.google.devtools.ksp"
     // Court quality gate (scripts/court_quality_gate.sh). Hand-held builds never apply these.
@@ -102,6 +107,9 @@ android {
         if (hydracamCourt) {
             court.java.srcDirs += 'src/court/kotlin'
             testCourt.java.srcDirs += 'src/testCourt/kotlin'
+            if (courtBench) {
+                courtDebug.manifest.srcFile 'src/courtBench/AndroidManifest.xml'
+            }
         }
     }
 
@@ -143,9 +151,20 @@ android {
     }
 
     buildTypes {
+        if (courtBench) {
+            debug {
+                applicationIdSuffix ".bench"
+            }
+        }
         release {
             signingConfig = signingConfigs.release
         }
+    }
+}
+
+if (courtBench) {
+    androidComponents.beforeVariants(androidComponents.selector().all()) { variant ->
+        if (variant.buildType != "debug") variant.enable = false
     }
 }
 
