@@ -24,6 +24,26 @@ import org.robolectric.util.ReflectionHelpers
 @Config(sdk = [28], manifest = Config.NONE)
 class CourtPreviewFanoutTest {
     @Test
+    fun aRejectedThirdCameraOutputSharesTheProxyBeforeDroppingLivePreview() {
+        val start = PreviewRoute.initial(rotated = false, hasPreview = true, uhd = false)
+        val attempts = generateSequence(start) { it.afterRejection() }.take(4).toList()
+        assertEquals(listOf(PreviewRoute.DIRECT, PreviewRoute.SHARED, PreviewRoute.OFF), attempts)
+    }
+
+    @Test
+    fun ultraHdAlreadySharesAndNoPreviewStaysDirectToTheRecordingEncoders() {
+        assertEquals(PreviewRoute.SHARED, PreviewRoute.initial(rotated = false, hasPreview = true, uhd = true))
+        assertEquals(PreviewRoute.OFF, PreviewRoute.initial(rotated = false, hasPreview = false, uhd = false))
+        assertEquals(null, PreviewRoute.OFF.afterRejection())
+    }
+
+    @Test
+    fun aRequiredRotationCannotFallBackToUnrotatedRecording() {
+        assertEquals(PreviewRoute.ROTATED, PreviewRoute.initial(rotated = true, hasPreview = false, uhd = false))
+        assertEquals(null, PreviewRoute.ROTATED.afterRejection())
+    }
+
+    @Test
     fun livePreviewKeepsRawOrientationWhileRecordingOutputsTurn() {
         val raw = floatArrayOf(
             0.8f, 0f, 0f, 0f,
